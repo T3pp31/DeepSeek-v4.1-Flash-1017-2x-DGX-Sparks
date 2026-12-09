@@ -13,13 +13,13 @@
 # Built by scripts/prepare.sh, never by hand: it passes the build arguments and a build context of this file,
 # zig/patches, zig/patches-inputs and rust/.
 ARG RUST_IMAGE=rust:1-slim-bookworm
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${RUST_IMAGE} AS rust-builder
 WORKDIR /rust
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/crates ./crates
 RUN cargo build --release --locked -p dsv41-imgdec -p dsv41-ctl
 
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
 # Optional ABLIT preparation uses the image's PyTorch and safetensors on CPU.
 RUN python3 -m pip install --no-cache-dir safetensors
