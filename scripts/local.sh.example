@@ -25,4 +25,12 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # KV_SHARD=1                  # each conversation's compressed KV once, on its owner Spark (0: off)
 # POOL=2101248                # total pool positions (zig/patches/0008); with KV_SHARD=1, empty: two owner parts of a CONTEXT
 #                             # window each, derived; the same POOL costs about half the KV memory a Spark sharded
-# KV_SHARD_DECODE=fetch       # fetch (reference) or owner (owner-computed decode); empty: the engine's default
+# KV_SHARD_DECODE=fetch       # fetch (reference; faster than owner across 1-4 streams with patch 0069) or owner; empty: default
+
+# Bit-exact serving tuning measured on a 2x DGX Spark pair (1800-2000 MHz GPU lock, 2.0 GHz CPU cap; docs/measurements.md):
+# GRAPH_CAP=256               # prevents CUDA graph cache evictions under KV_SHARD=1 (128 caused 1k-2k evictions over days)
+# export TF_DS_ENGRAM_LEAD=1  # reads each Engram layer's next prompt chunk ahead on dual AIO rings (0.00 ms NVMe wait in prefill)
+# export TF_DS_RDMA_CPUS=0    # pins tf-rdma-proxy to Cortex-A725 CPU 0, keeping X925 cores free for engine threads
+# export TF_FILL_CHUNKS=1     # slices long prefills to protect concurrent 4-stream decode (p95 ~1.06 s) while letting short
+# export TF_FILL_FIRST=1      # prompts and resumed turns (<= TF_FILL_CUT_IN new tokens) cut in ahead of long prefills
+# export TF_FILL_CUT_IN=8192  # (measured 2K cut-in TTFT during a 64K prefill: 28.59 s -> 1.85 s, -93.5%, bit-identical)

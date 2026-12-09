@@ -98,3 +98,28 @@ What is **not** checked: video input (`tools/validate.py` skips it where PyAV is
 less memory to spare; days of uptime; the spill tier and KV sharding on the current image (both are off in the deployment it was
 checked in); and the engine's behaviour at the memory floor under heavy concurrent long prompts (the watchdog exists because
 that can freeze a Spark; see [Memory and safety](memory-and-safety.md)).
+
+### Phase 2 profiling & bit-exact tuning (`0069` + `0070`, 1800–2000 MHz GPU lock)
+
+Measured on a 2× DGX Spark pair (`EXL3 2.9 bpw`, `KV_SHARD=1`, `SPILL_GIB=64`, `CONTEXT=1048576`, `PARALLEL=4`, CPU capped at 2.0 GHz, GPU locked at 1800–2000 MHz → 1963/1989 MHz, ~34–36 W) after patches `0069` (KV-shard fetch reuse) and `0070` (GPU radix-select top-k):
+
+**Prefill phase breakdown (`RANK1_PROFILE=2`, 103 × 2,048-token chunks across 16K/64K/128K, `TF_DS_ENGRAM_LEAD=1`)**:
+- Total: **965.1 ms/chunk** (~2,122 tok/s raw compute): `moe` **442.8 ms (45.9%)**, `attn` **259.5 ms (26.9%)**, `gather_m` **74.9 ms (7.8%)**, `gather_a` **53.9 ms (5.6%)**, `engram` **45.7 ms (4.7%)**, `mix_ffn` **44.7 ms (4.6%)**, `mix_attn` **43.1 ms (4.5%)**, `embed+head` **0.5 ms (0.1%)**.
+- `prefill_engram_ms` (206 calls): **`rows` (NVMe wait) = 0.00 ms** (fully hidden by `TF_DS_ENGRAM_LEAD=1`), `upload` 0.28 ms, `mm` 5.87 ms, `exchange` 10.91 ms, `gate` 3.45 ms per layer. Decode Engram: `engram_read_ms` 0.485 ms, `engram_hash_ms` 0.706 ms.
+
+**Bit-exact tuning A/B summary (all reply SHA-256 hashes verified identical to baseline)**:
+
+| Setting | Result at 1800–2000 MHz | Decision |
+| --- | --- | --- |
+| `TF_FILL_CHUNKS=1 TF_FILL_FIRST=1 TF_FILL_CUT_IN=8192` | 2K cut-in TTFT during a 64K cold prefill: **28.59 s → 1.85–1.90 s (-93.5%, 15.5× faster)**; concurrent decode p95 preserved (**1055.7 → 1060–1069 ms**). (`TF_FILL_CHUNKS=2` raised decode p95 to 2013.5 ms.) | **Recommended** for 4-stream chat |
+| `TF_DS_ENGRAM_LEAD=1` | 64K cold prefill `2050.6 → 2060.1 tok/s` (+0.5%), 128K `1981.5 → 1996.5 tok/s` (+0.8%); `prefill_engram_ms.rows = 0.00 ms`. | **Recommended** |
+| `TF_DS_T25_DRAFT_CAL` (`0050`) | `0.25`: mixed 4-stream (Thinking+Code+Prose+diverse) `95.98 → 88.22 tok/s` (**-8.1%**), Thinking 1s `68.21 → 66.09` (**-3.1%**); `0.50`: mixed 4s `85.49 tok/s` (**-10.9%**). Tighter drafts raise accept rate (`0.653 → 0.693`) but yield fewer tokens per fixed-cost 98.9 GiB weight pass. | **Keep off (`0`)** |
+| `KV_SHARD_DECODE=owner` vs `fetch` (`0022` + `0069`) | With `0069` cutting `fetch` from 38 to 8 layers/round, `fetch` beats `owner` across 1–4 sampled streams: mixed 4s `95.98` vs `92.64` (**+3.6%**), std 4s `111.72` vs `110.44` (+1.2%), Thinking 1s `68.21` vs `67.71` (+0.7%). | **Keep `fetch`** |
+| `TF_DS_IDX_SPLIT=1` (`0001`) | 64K `2060.1 → 2045.9 tok/s` (-0.7%), 128K `1996.5 → 2030.0 tok/s` (+1.7%). | **Keep default (131K+)** |
+
+**End-to-end gain (Baseline unpatched → `0069` + `0070` + recommended settings, 1800–2000 MHz, ~34–36 W)**:
+- Short-turn cut-in TTFT during 64K prefill: **28.59 s → 1.85 s (-93.5%)**
+- Resumed prefill (`26.6K cached + 10K new`): **1314.4 → 1840.9 tok/s (+40.1%, TTFT 7.72 → 5.52 s, RDMA bytes -87.2%)**
+- 4-stream sampled decode (`t=1.0, p=0.95, k=20`): **agg 106.38 → 109.16–111.72 tok/s (+2.6–5.0%)**, **sum 127.04 → 130.86–133.49 tok/s (+3.0–5.1%)**
+- 1-stream sampled decode: Code **63.85 → 65.13 tok/s (+2.0%)**, Prose **59.76 → 60.73 tok/s (+1.6%)**
+- 18K cold prefill: **1911.5 → 1964.9 tok/s (+2.8%)**
